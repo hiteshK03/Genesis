@@ -1,12 +1,17 @@
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 import torch
 
 import genesis as gs
+import genesis.engine.solvers.rigid.rigid_solver as rigid_solver
 import genesis.utils.geom as gu
 from genesis.engine.render_context import Lines
+from genesis.engine.solvers.rigid.constraint import solve_init_amdgpu
+from genesis.engine.solvers.rigid.data import RigidConfig
 from genesis.recorders.trajectory import TRAJECTORY_FORMAT, Trajectory
-from genesis.utils.misc import tensor_to_array
+from genesis.utils.misc import qd_to_numpy, tensor_to_array
 
 from ..utils.assertions import assert_allclose, assert_equal
 
@@ -702,3 +707,193 @@ def test_set_sol_params(n_envs, batched, tol):
     equality_b.set_sol_params([0.04, 0.7, 0.0, 0.0, 0.0, 0.0, 0.0])
     assert_allclose(equality_a.get_sol_params(), [0.03, 0.6, 1e-4, 1e-4, 0.0, 1e-4, 1.0], tol=tol)
     assert_allclose(equality_b.get_sol_params(), [0.04, 0.7, 1e-4, 1e-4, 0.0, 1e-4, 1.0], tol=tol)
+
+
+@pytest.mark.required
+# The AMDGPU paths are compiled in performance mode only, above the cooperative bound, which a core count of 1 brings
+# down to a few envs (see test_monolith_seed_oversaturated).
+@pytest.mark.performance_mode(True)
+@pytest.mark.parametrize("is_multi_island", [False, True])
+@pytest.mark.parametrize("backend", [gs.gpu])
+def test_amdgpu_fused_jaref_update_constraint(is_multi_island, monkeypatch, show_viewer):
+    if gs.backend != gs.amdgpu:
+        pytest.skip("AMDGPU-only path.")
+    monkeypatch.setattr(rigid_solver, "get_gpu_core_count", lambda: 1)
+
+    scene = gs.Scene(
+        viewer_options=gs.options.ViewerOptions(
+            camera_pos=(2.0, -2.0, 1.5),
+            camera_lookat=(0.0, 0.0, 0.3),
+        ),
+        show_viewer=show_viewer,
+    )
+    scene.add_entity(gs.morphs.Plane())
+    robot = scene.add_entity(
+        gs.morphs.URDF(
+            file="urdf/go2/urdf/go2.urdf",
+            pos=(0.0, 0.0, 0.5),
+        ),
+    )
+    box = None
+    if is_multi_island:
+        box = scene.add_entity(
+            gs.morphs.Box(
+                size=(0.1, 0.1, 0.1),
+                pos=(0.0, 0.0, 1.0),
+            ),
+        )
+    # 100 envs span a full block of 64 envs and a partial one
+    n_envs = 100
+    scene.build(n_envs=n_envs)
+    solver = scene.rigid_solver
+    assert solve_init_amdgpu.is_jaref_update_fused(solver.rigid_config)
+    assert solver.rigid_config.is_single_island != is_multi_island
+
+    # The envs start from distinct joint positions, then from the same ones permuted across the batch, so the result of
+    # an env must not depend on its slot. With a box, half the envs drop it onto the robot (one island) and the others
+    # far away from it (two islands, whose force gather takes the sparse scatter).
+    rng = np.random.default_rng(0)
+    dofs_idx = np.arange(6, robot.n_dofs)
+    robot.set_dofs_frictionloss(0.05, dofs_idx_local=dofs_idx)
+    init_pos = tensor_to_array(robot.get_dofs_position(dofs_idx_local=dofs_idx))
+    init_pos = init_pos + rng.uniform(-0.1, 0.1, size=init_pos.shape)
+    box_pos = np.where(np.arange(n_envs)[:, None] % 2 == 0, (0.0, 0.0, 0.8), (2.0, 0.0, 0.3))
+    perm = rng.permutation(n_envs)
+    results = []
+    for order in (np.arange(n_envs), perm):
+        scene.reset()
+        robot.set_dofs_position(init_pos[order], dofs_idx_local=dofs_idx)
+        if is_multi_island:
+            box.set_pos(box_pos[order])
+        for _ in range(60):
+            scene.step()
+        result = [tensor_to_array(robot.get_qpos()), tensor_to_array(robot.get_dofs_velocity())]
+        if is_multi_island:
+            result.append(tensor_to_array(box.get_qpos()))
+        results.append(result)
+    assert np.isfinite(results[0][0]).all() and np.isfinite(results[0][1]).all()
+    # The robot fell onto the plane and stands on it
+    assert ((results[0][0][:, 2] > 0.05) & (results[0][0][:, 2] < 0.5)).all()
+    for value, value_perm in zip(*results):
+        assert_equal(value_perm, value[perm])
+
+
+@pytest.mark.required
+@pytest.mark.performance_mode(True)
+@pytest.mark.parametrize("is_multi_island, k_lanes", [(False, 8), (True, 4), (False, 2)])
+@pytest.mark.parametrize("backend", [gs.gpu])
+def test_amdgpu_fused_jaref_update_constraint_vs_generic(is_multi_island, k_lanes, monkeypatch):
+    if gs.backend != gs.amdgpu:
+        pytest.skip("AMDGPU-only path.")
+    monkeypatch.setattr(rigid_solver, "get_gpu_core_count", lambda: 1)
+    # K halves from 8 while 100 envs times K exceed the lanes in flight (32 per core)
+    if k_lanes < solve_init_amdgpu.K_LANES:
+        monkeypatch.setattr(solve_init_amdgpu, "get_gpu_core_count", lambda: 16 if k_lanes == 4 else 1)
+    rigid_config_init_orig = RigidConfig.__init__
+    n_envs = 100
+    rng = np.random.default_rng(0)
+    values = []
+    for is_fused in (True, False):
+        # Static configs are immutable, so the generic passes (parallel Jaref initialization) are forced where the
+        # solver constructs its config, every other static choice unchanged
+        def rigid_config_init(self, **kwargs):
+            kwargs["prefer_decomposed_solver"] = 0
+            if not is_fused:
+                kwargs["enable_parallel_init"] = True
+            rigid_config_init_orig(self, **kwargs)
+
+        monkeypatch.setattr(RigidConfig, "__init__", rigid_config_init)
+        scene = gs.Scene(
+            rigid_options=gs.options.RigidOptions(
+                constraint_solver=gs.constraint_solver.Newton,
+                iterations=1,
+            ),
+            show_viewer=False,
+        )
+        scene.add_entity(gs.morphs.Plane())
+        robot = scene.add_entity(
+            gs.morphs.URDF(
+                file="urdf/go2/urdf/go2.urdf",
+                pos=(0.0, 0.0, 0.3),
+            ),
+        )
+        # A far box makes every env hold two islands, whose force gather takes the sparse scatter
+        if is_multi_island:
+            scene.add_entity(
+                gs.morphs.Box(
+                    size=(0.1, 0.1, 0.1),
+                    pos=(2.0, 0.0, 0.045),
+                ),
+            )
+        scene.build(n_envs=n_envs)
+        solver = scene.rigid_solver
+        constraint_state = solver.constraint_solver.constraint_state
+        assert solve_init_amdgpu.is_jaref_update_fused(solver.rigid_config) == is_fused
+        assert solve_init_amdgpu.k_lanes(constraint_state.jac) == k_lanes
+        dofs_idx = np.arange(6, robot.n_dofs)
+        robot.set_dofs_frictionloss(0.05, dofs_idx_local=dofs_idx)
+        if is_fused:
+            init_pos = tensor_to_array(robot.get_dofs_position(dofs_idx_local=dofs_idx))
+            init_pos = init_pos + rng.uniform(-0.2, 0.2, size=init_pos.shape)
+        robot.set_dofs_position(init_pos, dofs_idx_local=dofs_idx)
+        scene.step()
+        assert (qd_to_numpy(constraint_state.n_rows) > 0).all()
+        values.append(
+            [
+                qd_to_numpy(constraint_state.Jaref),
+                qd_to_numpy(constraint_state.efc_force),
+                qd_to_numpy(constraint_state.qfrc_constraint),
+                qd_to_numpy(constraint_state.cost),
+                qd_to_numpy(constraint_state.qacc),
+            ]
+        )
+    for value_fused, value_generic in zip(*values):
+        assert_equal(value_fused, value_generic)
+
+
+@pytest.mark.required
+def test_amdgpu_fused_jaref_update_constraint_dispatch(monkeypatch):
+    # A static rigid config on AMDGPU in performance mode above the cooperative bound, which takes the fused pass, then
+    # each option that keeps the generic passes
+    rigid_config_kwargs = dict(
+        backend=gs.amdgpu,
+        para_level=gs.PARA_LEVEL.ALL,
+        enable_collision=True,
+        use_hibernation=False,
+        batch_links_info=False,
+        batch_dofs_info=False,
+        batch_joints_info=False,
+        enable_mujoco_compatibility=False,
+        enable_elliptic_friction=False,
+        enable_signorini_contact=False,
+        enable_multi_contact=True,
+        enable_joint_limit=True,
+        box_box_detection=False,
+        sparse_solve=False,
+        integrator=gs.integrator.approximate_implicitfast,
+        solver_type=gs.constraint_solver.Newton,
+        requires_grad=False,
+    )
+    assert solve_init_amdgpu.is_jaref_update_fused(RigidConfig(**rigid_config_kwargs))
+    for key, value in (
+        ("backend", gs.cpu),
+        ("requires_grad", True),
+        ("enable_parallel_init", True),
+        ("enable_cooperative_constraint_kernels", True),
+        ("enable_constraint_env_first", True),
+        ("sparse_solve", True),
+        ("para_level", gs.PARA_LEVEL.PARTIAL),
+        ("enable_elliptic_friction", True),
+        ("enable_signorini_contact", True),
+    ):
+        assert not solve_init_amdgpu.is_jaref_update_fused(RigidConfig(**{**rigid_config_kwargs, key: value}))
+
+    # Lanes per env from the env count of the env-last Jacobian: 8 while the envs times the lanes fit the lanes in
+    # flight, halving down to 2 past them. An env count that is not a static integer keeps the default.
+    jac = torch.zeros((3, 18, 4))
+    monkeypatch.setattr(solve_init_amdgpu, "get_gpu_core_count", lambda: 1)
+    assert solve_init_amdgpu.k_lanes(jac) == solve_init_amdgpu.K_LANES
+    monkeypatch.setattr(solve_init_amdgpu, "get_gpu_core_count", lambda: 0)
+    assert solve_init_amdgpu.k_lanes(jac) == solve_init_amdgpu.MIN_K_LANES
+    for n_envs in (None, True):
+        assert solve_init_amdgpu.k_lanes(SimpleNamespace(shape=(3, 18, n_envs))) == solve_init_amdgpu.K_LANES
